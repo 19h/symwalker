@@ -19,6 +19,9 @@ symwalker --max-depth 2 /usr
 
 # JSON output
 symwalker --json /usr/bin > results.json
+
+# Independent JSON records as each binary finishes
+symwalker --jsonl ./firmware ./vmlinux > results.jsonl
 ```
 
 ### Filtering
@@ -27,8 +30,8 @@ symwalker --json /usr/bin > results.json
 # Only binaries with local debug symbols
 symwalker --local-only ~/project/target/debug
 
-# Only binaries with remote symbols (requires network)
-symwalker --check-remote --remote-only /usr/bin
+# Only binaries confirmed by a symbol server
+symwalker --search /usr/bin
 
 # Show stripped binaries
 symwalker --show-stripped /usr/bin
@@ -54,7 +57,10 @@ symwalker --json /usr/bin | jq '.[] | select(.architecture == "ARM64")'
 symwalker --check-remote /usr/bin
 
 # Download debug symbols
-symwalker --check-remote --download-remote -o ./symbols /usr/bin
+symwalker --download-remote -o ./symbols /usr/bin
+
+# Download symbols next to each binary
+symwalker -d -n ./vmlinux
 
 # Custom debuginfod server
 symwalker --check-remote --debuginfod-urls https://my-server.com/ /usr/bin
@@ -69,6 +75,9 @@ symwalker --json /usr/bin | jq '.[] | select(.build_id != null)'
 # Copy binaries and symbols
 symwalker --copy-binaries -o ./analysis /usr/local/bin
 
+# Preserve duplicate basenames from separate firmware trees
+symwalker -b --preserve-tree --download-remote -o ./analysis ../firmwares
+
 # Security audit
 symwalker --json --security /usr/bin | jq '.[] | {path: .file_path, pie: .is_pie, nx: .has_nx, canary: .has_canary}'
 
@@ -82,7 +91,7 @@ symwalker --json /usr/bin | jq 'group_by(.architecture) | map({arch: .[0].archit
 ## JSON Output Fields
 
 ### Common Fields
-- `file_path` - Full path to binary
+- `file_path` - Path as scanned
 - `file_size` - Size in bytes
 - `file_modified` - Last modification timestamp
 - `binary_type` - "ELF" or "Mach-O"
@@ -110,8 +119,9 @@ symwalker --json /usr/bin | jq 'group_by(.architecture) | map({arch: .[0].archit
 
 ### Debug Information
 - `debug_file_path` - Path to local debug file/bundle
-- `debuginfod_available` - Boolean, remote symbols available (null if not checked)
+- `debuginfod_available` - True for confirmed availability, false for confirmed absence, or null when unknown
 - `debuginfod_url` - URL for remote symbols
+- `debuginfod_error` - Error detail when lookup fails, if present
 
 ### Binary Properties
 - `entry_point` - Entry point address (hex string)
@@ -121,7 +131,7 @@ symwalker --json /usr/bin | jq 'group_by(.architecture) | map({arch: .[0].archit
 ## Exit Codes
 
 - `0` - Success
-- `1` - General error
+- `1` - One or more paths, inspections, remote lookups, or transfers failed. Independent results are still emitted.
 - `2` - Command-line argument error
 
 ## Environment Variables
@@ -139,7 +149,8 @@ export NO_COLOR=1
 - `✓` - Available/Present/Enabled
 - `✗` - Not available/Missing/Disabled
 - `?` - Unknown/Not checked
-- `●` - Binary entry marker
+- `+` - Local or remotely available symbols
+- `-` - Other binary entries
 
 ## Tips and Tricks
 
@@ -149,9 +160,13 @@ export NO_COLOR=1
 # Fast local scan (no network)
 symwalker /usr/bin --max-depth 1
 
-# Remote checks are slow - use sparingly
-symwalker --check-remote /usr/bin  # Can take minutes for large directories
+# Tune independent local and remote worker limits
+symwalker --scan-jobs 8 --jobs 16 --check-remote /usr/bin
 ```
+
+The startup line, periodic progress, and final progress totals are written to
+stderr. Redirect stdout to capture only result records. `--quiet` suppresses
+the progress messages and retains diagnostic errors.
 
 ### Filtering with jq
 

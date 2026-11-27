@@ -1,213 +1,143 @@
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-/// Intelligent heuristics for finding debug symbols
-pub struct SymbolFinder<'a> {
-    binary_path: &'a Path,
-}
+use walkdir::WalkDir;
 
-impl<'a> SymbolFinder<'a> {
-    pub fn new(binary_path: &'a Path) -> Self {
-        Self { binary_path }
-    }
-    
-    /// Find debug file using build-id (ELF)
-    /// Standard locations:
-    /// - /usr/lib/debug/.build-id/XX/YYYYYYYY.debug
-    /// - /usr/lib/debug/.build-id/XX/YYYYYYYY
-    pub fn find_by_build_id(&self, build_id: &str) -> Option<PathBuf> {
-        if build_id.len() < 3 {
-            return None;
+use crate::binary::{open_file, read_magic, Kind};
+use crate::{elf, macho};
+
+pub fn find_elf(
+    binary: &Path,
+    build_id: Option<&str>,
+    debuglink: Option<(&str, Option<u32>)>,
+) -> Option<PathBuf> {
+    let parent = binary.parent()?;
+    if let Some(id) = build_id.filter(|id| id.len() > 2) {
+        let (prefix, suffix) = id.split_at(2);
+        for base in ["/usr/lib/debug/.build-id", "/lib/debug/.build-id"] {
+            let directory = Path::new(base).join(prefix);
+            for path in [
+                directory.join(format!("{suffix}.debug")),
+                directory.join(suffix),
+            ] {
+                if path.is_file() && elf::build_id(&path).ok().flatten().as_deref() == Some(id) {
+                    return Some(path);
+                }
+            }
         }
-        
-        let (prefix, suffix) = build_id.split_at(2);
-        
-        let standard_paths = vec![
-            format!("/usr/lib/debug/.build-id/{}/{}.debug", prefix, suffix),
-            format!("/usr/lib/debug/.build-id/{}/{}", prefix, suffix),
-            format!("/lib/debug/.build-id/{}/{}.debug", prefix, suffix),
-            format!("/lib/debug/.build-id/{}/{}", prefix, suffix),
-        ];
-        
-        for path_str in standard_paths {
-            let path = PathBuf::from(path_str);
-            if path.exists() && path.is_file() {
+    }
+    if let Some((name, crc)) = debuglink {
+        let global = parent
+            .strip_prefix("/")
+            .ok()
+            .map(|path| Path::new("/usr/lib/debug").join(path).join(name));
+        for path in [
+            Some(parent.join(name)),
+            Some(parent.join(".debug").join(name)),
+            global,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if path != binary && matches_elf(&path, build_id, crc) {
                 return Some(path);
             }
         }
-        
-        None
     }
-    
-    /// Find debug file using .gnu_debuglink (ELF)
-    /// Looks in:
-    /// - Same directory as binary
-    /// - Same directory/.debug/
-    /// - /usr/lib/debug/<path>
-    pub fn find_by_debuglink(&self, debuglink: &str) -> Option<PathBuf> {
-        if let Some(parent) = self.binary_path.parent() {
-            // Same directory
-            let same_dir = parent.join(debuglink);
-            if same_dir.exists() && same_dir.is_file() {
-                return Some(same_dir);
-            }
-            
-            // .debug subdirectory
-            let debug_subdir = parent.join(".debug").join(debuglink);
-            if debug_subdir.exists() && debug_subdir.is_file() {
-                return Some(debug_subdir);
-            }
-            
-            // /usr/lib/debug/<full-path>
-            let full_path = self.binary_path.to_string_lossy();
-            if full_path.starts_with('/') {
-                let debug_path = format!("/usr/lib/debug{}", full_path);
-                let debug_file = PathBuf::from(debug_path).with_file_name(debuglink);
-                if debug_file.exists() && debug_file.is_file() {
-                    return Some(debug_file);
-                }
-            }
-        }
-        
-        None
+    let filename = binary.file_name()?;
+    let candidates = [
+        appended(binary, ".debug"),
+        parent.join(".debug").join(filename),
+    ];
+    candidates
+        .into_iter()
+        .find(|path| matches_elf(path, build_id, None))
+}
+
+fn matches_elf(path: &Path, expected: Option<&str>, crc: Option<u32>) -> bool {
+    if !path.is_file() {
+        return false;
     }
-    
-    /// Find .debug file adjacent to binary (ELF)
-    pub fn find_adjacent_debug(&self) -> Option<PathBuf> {
-        if let Some(parent) = self.binary_path.parent() {
-            if let Some(filename) = self.binary_path.file_name() {
-                let mut debug_name = filename.to_os_string();
-                debug_name.push(".debug");
-                
-                let debug_path = parent.join(debug_name);
-                if debug_path.exists() && debug_path.is_file() {
-                    return Some(debug_path);
-                }
-                
-                // Try in .debug subdirectory
-                let debug_subdir = parent.join(".debug").join(filename);
-                if debug_subdir.exists() && debug_subdir.is_file() {
-                    return Some(debug_subdir);
-                }
+    if let Some(crc) = crc {
+        let result = open_file(path).and_then(|mut file| {
+            if read_magic(&mut file)? != Some(Kind::Elf) {
+                return Ok(false);
             }
-        }
-        
-        None
+            file.rewind()?;
+
+            let mut hasher = CrcWriter(crc32fast::Hasher::new());
+            io::copy(&mut file, &mut hasher)?;
+            Ok(hasher.0.finalize() == crc)
+        });
+        return result.unwrap_or(false);
     }
-    
-    /// Find dSYM bundle by UUID (Mach-O)
-    /// Standard locations:
-    /// - <binary>.dSYM
-    /// - <binary-dir>/<binary>.dSYM
-    /// - ~/Library/Developer/Xcode/DerivedData/*/Build/Products/*/*.dSYM
-    pub fn find_dsym_by_uuid(&self, uuid: &str) -> Option<PathBuf> {
-        // Try adjacent dSYM first
-        if let Some(dsym) = self.find_adjacent_dsym() {
-            if self.verify_dsym_uuid(&dsym, uuid) {
-                return Some(dsym);
-            }
-        }
-        
-        // Search in common Xcode locations
-        if let Some(home) = dirs::home_dir() {
-            let derived_data = home.join("Library/Developer/Xcode/DerivedData");
-            if derived_data.exists() {
-                if let Some(dsym) = self.search_derived_data(&derived_data, uuid) {
-                    return Some(dsym);
-                }
-            }
-        }
-        
-        None
+    elf::build_id(path).is_ok_and(|actual| expected.is_none() || actual.as_deref() == expected)
+}
+
+struct CrcWriter(crc32fast::Hasher);
+
+impl io::Write for CrcWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
     }
-    
-    /// Find adjacent dSYM bundle (Mach-O)
-    pub fn find_adjacent_dsym(&self) -> Option<PathBuf> {
-        if let Some(parent) = self.binary_path.parent() {
-            if let Some(filename) = self.binary_path.file_name() {
-                let mut dsym_name = filename.to_os_string();
-                dsym_name.push(".dSYM");
-                
-                let dsym_path = parent.join(dsym_name);
-                if dsym_path.exists() && dsym_path.is_dir() {
-                    return Some(dsym_path);
-                }
-            }
-        }
-        
-        None
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
-    
-    fn verify_dsym_uuid(&self, dsym_path: &Path, expected_uuid: &str) -> bool {
-        // Look for DWARF file inside dSYM bundle
-        // Structure: <name>.dSYM/Contents/Resources/DWARF/<name>
-        let contents = dsym_path.join("Contents/Resources/DWARF");
-        
-        if !contents.exists() {
-            return false;
+}
+
+pub fn appended(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+#[derive(Default)]
+pub struct DsymIndex(OnceLock<HashMap<String, PathBuf>>);
+
+impl DsymIndex {
+    pub fn find(&self, path: &Path, uuid: &str) -> Option<PathBuf> {
+        let adjacent = appended(path, ".dSYM");
+        if bundle_uuids(&adjacent).iter().any(|value| value == uuid) {
+            return Some(adjacent);
         }
-        
-        // Read directory and check first file (usually matches binary name)
-        if let Ok(entries) = fs::read_dir(contents) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    // Try to extract UUID from this file and compare
-                    if let Ok(file) = fs::File::open(&path) {
-                        if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-                            if let Ok(mach) = goblin::mach::Mach::parse(&mmap) {
-                                let macho = match mach {
-                                    goblin::mach::Mach::Binary(m) => m,
-                                    _ => return false,
-                                };
-                                
-                                for lc in &macho.load_commands {
-                                    if let goblin::mach::load_command::CommandVariant::Uuid(uuid_cmd) = lc.command {
-                                        let uuid = uuid::Uuid::from_bytes(uuid_cmd.uuid).to_string().to_uppercase();
-                                        return uuid == expected_uuid;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        
-        false
+        self.0.get_or_init(index_derived_data).get(uuid).cloned()
     }
-    
-    fn search_derived_data(&self, derived_data: &Path, uuid: &str) -> Option<PathBuf> {
-        // This is a simplified search - could be made more sophisticated
-        // Walk through DerivedData looking for matching dSYM bundles
-        
-        use walkdir::WalkDir;
-        
-        for entry in WalkDir::new(derived_data)
-            .max_depth(5)
-            .follow_links(false)
+}
+
+fn index_derived_data() -> HashMap<String, PathBuf> {
+    let mut index = HashMap::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let root = Path::new(&home).join("Library/Developer/Xcode/DerivedData");
+        for entry in WalkDir::new(root)
+            .max_depth(8)
+            .sort_by_file_name()
             .into_iter()
-            .filter_map(|e| e.ok())
+            .filter_map(Result::ok)
         {
-            let path = entry.path();
-            if path.is_dir() && path.extension().and_then(|s| s.to_str()) == Some("dSYM") {
-                if self.verify_dsym_uuid(path, uuid) {
-                    return Some(path.to_path_buf());
+            if entry.file_type().is_dir()
+                && entry.path().extension().is_some_and(|ext| ext == "dSYM")
+            {
+                for uuid in bundle_uuids(entry.path()) {
+                    index.entry(uuid).or_insert_with(|| entry.path().to_owned());
                 }
             }
         }
-        
-        None
     }
+    index
 }
 
-// Add dirs crate for home_dir
-mod dirs {
-    use std::path::PathBuf;
-    use std::env;
-    
-    pub fn home_dir() -> Option<PathBuf> {
-        env::var_os("HOME").map(PathBuf::from)
-    }
+fn bundle_uuids(path: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(path.join("Contents/Resources/DWARF")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .flat_map(|entry| macho::uuids(&entry.path()).unwrap_or_default())
+        .collect()
 }
-

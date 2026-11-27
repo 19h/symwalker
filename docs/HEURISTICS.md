@@ -90,7 +90,7 @@ The `.gnu_debuglink` section contains:
 **Advantages:**
 - Works without build-id
 - Explicitly specified by binary
-- CRC verification available
+- A recorded CRC32 must match before the debuglink candidate is accepted.
 
 **Disadvantages:**
 - Relative path only
@@ -117,10 +117,13 @@ https://SERVER/buildid/BUILDID/source/PATH
 - `https://debuginfod.debian.net/` - Debian packages
 
 **Detection Process:**
-1. Extract build-id from binary
-2. Construct URL for each server
-3. Send HTTP HEAD request
-4. Check for 200 OK response
+1. Read the GNU build ID from the ELF note.
+2. Probe each configured server with HTTP HEAD. A server that rejects HEAD
+   with 405 or 501 is probed with a ranged GET.
+3. Record success, confirmed absence, or lookup failure. HTTP 404 and 410
+   indicate absence at that endpoint.
+4. If a download is requested, stage the GET response and check that the ELF
+   build ID matches before publishing it.
 
 **Environment Variable:**
 ```bash
@@ -200,14 +203,8 @@ MyApp.dSYM/
    ~/Library/Developer/Xcode/DerivedData/*/Build/Products/Release/
    ```
 
-3. **Spotlight search** (macOS)
-   - Query: `kMDItemFSName == "*.dSYM"`
-   - Filter by UUID match
-
-4. **Archive locations**
-   ```
-   ~/Library/Developer/Xcode/Archives/*/dSYMs/
-   ```
+With `--check-dsym`, the first adjacent lookup that needs a fallback builds a
+UUID index of dSYM bundles in DerivedData. Later lookups reuse that index.
 
 ### 3. UUID Verification
 
@@ -240,71 +237,36 @@ macOS maintains a cache of system shared libraries. Debug information may be ava
 
 ### ELF Resolution Algorithm
 
-```
-1. Check for embedded debug sections
-   ├─ Yes → Use embedded debug info
-   └─ No → Continue
-
-2. Extract build-id
-   ├─ Found → Check /usr/lib/debug/.build-id/
-   │   ├─ Found → Return debug file
-   │   └─ Not found → Continue to debuginfod
-   └─ Not found → Check gnu_debuglink
-
-3. Check debuginfod (if --check-remote)
-   ├─ Available → Return remote URL
-   └─ Not available → Continue
-
-4. Check gnu_debuglink
-   ├─ Found → Search standard locations
-   │   ├─ Found → Return debug file
-   │   └─ Not found → Continue
-   └─ Not found → Continue
-
-5. Check adjacent .debug file
-   ├─ Found → Return debug file
-   └─ Not found → No symbols found
-```
+1. Record embedded debug sections, the build ID, and the GNU debuglink.
+2. Try the build-ID directories and verify the ELF build ID.
+3. Try the GNU debuglink locations and verify the recorded CRC32 when present.
+4. Try adjacent debug files and compare build IDs when the binary has one.
+5. Check debuginfod when requested. Download modes fetch missing symbols.
 
 ### Mach-O Resolution Algorithm
 
-```
-1. Check for embedded __DWARF segment
-   ├─ Yes → Use embedded debug info
-   └─ No → Continue
-
-2. Extract UUID
-   └─ Found → Search for dSYM bundle
-
-3. Check adjacent directory
-   ├─ Found dSYM → Verify UUID
-   │   ├─ Match → Return dSYM
-   │   └─ Mismatch → Continue
-   └─ Not found → Continue
-
-4. Search Xcode DerivedData (if --check-dsym)
-   ├─ Found candidates → Verify UUIDs
-   │   ├─ Match → Return dSYM
-   │   └─ No match → Continue
-   └─ Not found → No symbols found
-```
+1. Record embedded DWARF and the UUID. Universal binaries report the first slice.
+2. With `--check-dsym`, look for the UUID in every debug file and every slice
+   of the adjacent dSYM bundle.
+3. Look up the UUID in the DerivedData index when the adjacent bundle does
+   not match.
 
 ## Performance Considerations
 
 ### Fast Operations
-- Embedded debug detection (mmap'd file access)
+- Embedded debug detection (section header reads)
 - Build-ID extraction (direct section read)
 - UUID extraction (load command parsing)
 
 ### Moderate Operations
 - Build-ID resolution (filesystem stat calls)
-- Adjacent file search (directory listing)
-- GNU debuglink resolution (multiple stat calls)
+- Adjacent file search (direct path lookups)
+- GNU debuglink resolution (path lookups and a streaming CRC32 over a candidate)
 
 ### Slow Operations
-- Debuginfod queries (network latency: 50-200ms per request)
-- Xcode DerivedData search (recursive directory traversal)
-- UUID verification (requires parsing multiple files)
+- Debuginfod queries and downloads (network and disk throughput)
+- Initial DerivedData index (one directory traversal per run when needed)
+- UUID verification (load command reads for candidate debug files)
 
 ## Best Practices
 

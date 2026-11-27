@@ -1,333 +1,262 @@
-use std::path::{Path, PathBuf};
-use anyhow::Result;
-use chrono::{DateTime, Utc};
-use goblin::elf::{Elf, header::*, program_header::*};
+use std::path::{Component, Path};
 
-use crate::binary::BinaryInfo;
-use crate::cli::Args;
-use crate::symbol_finder::SymbolFinder;
-use crate::debuginfod::DebuginfodClient;
+use anyhow::{Context, Result};
+use object::elf::*;
+use object::read::elf::{FileHeader, NoteIterator, ProgramHeader, SectionHeader, Sym};
+use object::{Endianness, ReadRef};
 
-pub struct ElfAnalyzer<'a> {
-    path: &'a Path,
-    data: &'a [u8],
-    elf: Elf<'a>,
-    file_size: u64,
-    file_modified: DateTime<Utc>,
-}
+use crate::binary::{c_string, open_file, read_magic, BinaryInfo, Image, ImageData, Kind};
+use crate::elf_dynamic::Dynamic;
 
-impl<'a> ElfAnalyzer<'a> {
-    pub fn new(
-        path: &'a Path,
-        data: &'a [u8],
-        file_size: u64,
-        file_modified: DateTime<Utc>,
-    ) -> Result<Self> {
-        let elf = Elf::parse(data)?;
-        Ok(Self {
-            path,
-            data,
-            elf,
-            file_size,
-            file_modified,
-        })
-    }
-    
-    pub fn analyze(&self, args: &Args) -> Result<BinaryInfo> {
-        let architecture = self.get_architecture();
-        let is_64bit = self.elf.is_64;
-        let is_stripped = self.is_stripped();
-        let debug_sections = self.find_debug_sections();
-        let has_debug_info = !debug_sections.is_empty();
-        let build_id = self.extract_build_id();
-        let gnu_debuglink = self.extract_gnu_debuglink();
-        let (is_pie, is_executable, is_library) = self.get_binary_type();
-        let entry_point = if self.elf.entry > 0 {
-            Some(format!("0x{:x}", self.elf.entry))
-        } else {
-            None
-        };
-        let interpreter = self.get_interpreter();
-        
-        // Security features
-        let (has_nx, has_relro) = self.check_security_features();
-        let has_canary = self.check_stack_canary();
-        let has_fortify = self.check_fortify();
-        
-        // Find local debug symbols
-        let debug_file_path = self.find_local_debug_file(&build_id, &gnu_debuglink);
-        
-        // Check remote symbols via debuginfod
-        let (debuginfod_available, debuginfod_url) = if args.check_remote {
-            self.check_debuginfod(&build_id, args)
-        } else {
-            (None, None)
-        };
-        
-        Ok(BinaryInfo {
-            file_path: self.path.to_path_buf(),
-            file_size: self.file_size,
-            file_modified: self.file_modified,
-            binary_type: "ELF".to_string(),
-            architecture,
-            is_64bit,
-            is_stripped,
-            has_debug_info,
-            build_id,
-            gnu_debuglink,
-            debug_sections,
-            uuid: None,
-            dsym_bundle: None,
-            debug_file_path,
-            debuginfod_available,
-            debuginfod_url,
-            entry_point,
-            interpreter,
-            is_pie,
-            is_executable,
-            is_library,
-            has_nx,
-            has_canary,
-            has_relro,
-            has_fortify,
-        })
-    }
-    
-    fn get_architecture(&self) -> String {
-        match self.elf.header.e_machine {
-            EM_X86_64 => "x86_64".to_string(),
-            EM_386 => "i386".to_string(),
-            EM_ARM => "ARM".to_string(),
-            EM_AARCH64 => "AArch64".to_string(),
-            EM_RISCV => "RISC-V".to_string(),
-            EM_PPC => "PowerPC".to_string(),
-            EM_PPC64 => "PowerPC64".to_string(),
-            EM_MIPS => "MIPS".to_string(),
-            EM_S390 => "S390".to_string(),
-            _ => format!("Unknown (0x{:x})", self.elf.header.e_machine),
-        }
-    }
-    
-    fn is_stripped(&self) -> bool {
-        // Check if .symtab section exists
-        !self.elf.section_headers.iter().any(|sh| {
-            if let Some(name) = self.elf.shdr_strtab.get_at(sh.sh_name) {
-                name == ".symtab"
-            } else {
-                false
-            }
-        })
-    }
-    
-    fn find_debug_sections(&self) -> Vec<String> {
-        let mut sections = Vec::new();
-        
-        for sh in &self.elf.section_headers {
-            if let Some(name) = self.elf.shdr_strtab.get_at(sh.sh_name) {
-                if name.starts_with(".debug_") || name == ".zdebug_info" {
-                    sections.push(name.to_string());
-                }
-            }
-        }
-        
-        sections.sort();
-        sections
-    }
-    
-    fn extract_build_id(&self) -> Option<String> {
-        // Look for .note.gnu.build-id section
-        for sh in &self.elf.section_headers {
-            if let Some(name) = self.elf.shdr_strtab.get_at(sh.sh_name) {
-                if name == ".note.gnu.build-id" {
-                    let offset = sh.sh_offset as usize;
-                    let size = sh.sh_size as usize;
-                    
-                    if offset + size <= self.data.len() {
-                        if let Some(build_id) = self.parse_build_id_note(&self.data[offset..offset + size]) {
-                            return Some(build_id);
-                        }
-                    }
-                }
-            }
-        }
-        
-        // Also check PT_NOTE segments
-        for ph in &self.elf.program_headers {
-            if ph.p_type == PT_NOTE {
-                let offset = ph.p_offset as usize;
-                let size = ph.p_filesz as usize;
-                
-                if offset + size <= self.data.len() {
-                    if let Some(build_id) = self.parse_build_id_note(&self.data[offset..offset + size]) {
-                        return Some(build_id);
-                    }
-                }
-            }
-        }
-        
-        None
-    }
-    
-    fn parse_build_id_note(&self, data: &[u8]) -> Option<String> {
-        if data.len() < 12 {
-            return None;
-        }
-        
-        let mut offset = 0;
-        while offset + 12 <= data.len() {
-            let namesz = u32::from_ne_bytes([data[offset], data[offset+1], data[offset+2], data[offset+3]]) as usize;
-            let descsz = u32::from_ne_bytes([data[offset+4], data[offset+5], data[offset+6], data[offset+7]]) as usize;
-            let note_type = u32::from_ne_bytes([data[offset+8], data[offset+9], data[offset+10], data[offset+11]]);
-            
-            offset += 12;
-            
-            // Align to 4 bytes
-            let namesz_aligned = (namesz + 3) & !3;
-            let descsz_aligned = (descsz + 3) & !3;
-            
-            if offset + namesz_aligned + descsz_aligned > data.len() {
-                break;
-            }
-            
-            // NT_GNU_BUILD_ID = 3
-            if note_type == 3 && namesz >= 4 && &data[offset..offset+4] == b"GNU\0" {
-                let build_id_offset = offset + namesz_aligned;
-                if build_id_offset + descsz <= data.len() {
-                    let build_id_bytes = &data[build_id_offset..build_id_offset + descsz];
-                    return Some(hex::encode(build_id_bytes));
-                }
-            }
-            
-            offset += namesz_aligned + descsz_aligned;
-        }
-        
-        None
-    }
-    
-    fn extract_gnu_debuglink(&self) -> Option<String> {
-        for sh in &self.elf.section_headers {
-            if let Some(name) = self.elf.shdr_strtab.get_at(sh.sh_name) {
-                if name == ".gnu_debuglink" {
-                    let offset = sh.sh_offset as usize;
-                    let size = sh.sh_size as usize;
-                    
-                    if offset + size <= self.data.len() {
-                        let data = &self.data[offset..offset + size];
-                        // Find null terminator
-                        if let Some(null_pos) = data.iter().position(|&b| b == 0) {
-                            if let Ok(filename) = std::str::from_utf8(&data[..null_pos]) {
-                                return Some(filename.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-    
-    fn get_binary_type(&self) -> (bool, bool, bool) {
-        let is_executable = self.elf.header.e_type == ET_EXEC || self.elf.header.e_type == ET_DYN;
-        let is_library = self.elf.header.e_type == ET_DYN;
-        
-        // Check if PIE by looking for PT_INTERP (which indicates executable)
-        // and ET_DYN type together
-        let has_interp = self.elf.program_headers.iter()
-            .any(|ph| ph.p_type == PT_INTERP);
-        let is_pie = self.elf.header.e_type == ET_DYN && has_interp;
-        
-        (is_pie, is_executable, is_library)
-    }
-    
-    fn get_interpreter(&self) -> Option<String> {
-        for ph in &self.elf.program_headers {
-            if ph.p_type == PT_INTERP {
-                let offset = ph.p_offset as usize;
-                let size = ph.p_filesz as usize;
-                
-                if offset + size <= self.data.len() {
-                    let data = &self.data[offset..offset + size];
-                    if let Some(null_pos) = data.iter().position(|&b| b == 0) {
-                        if let Ok(interp) = std::str::from_utf8(&data[..null_pos]) {
-                            return Some(interp.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-    
-    fn check_security_features(&self) -> (bool, bool) {
-        let mut has_nx = false;
-        let mut has_relro = false;
-        
-        // Check for GNU_STACK (NX)
-        for ph in &self.elf.program_headers {
-            if ph.p_type == PT_GNU_STACK {
-                has_nx = (ph.p_flags & PF_X) == 0;
-            }
-            if ph.p_type == PT_GNU_RELRO {
-                has_relro = true;
-            }
-        }
-        
-        (has_nx, has_relro)
-    }
-    
-    fn check_stack_canary(&self) -> bool {
-        // Look for __stack_chk_fail symbol
-        for sym in &self.elf.dynsyms {
-            if let Some(name) = self.elf.dynstrtab.get_at(sym.st_name) {
-                if name.contains("stack_chk_fail") || name.contains("stack_chk_guard") {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-    
-    fn check_fortify(&self) -> bool {
-        // Look for fortified functions like __memcpy_chk
-        for sym in &self.elf.dynsyms {
-            if let Some(name) = self.elf.dynstrtab.get_at(sym.st_name) {
-                if name.ends_with("_chk") {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-    
-    fn find_local_debug_file(&self, build_id: &Option<String>, gnu_debuglink: &Option<String>) -> Option<PathBuf> {
-        let finder = SymbolFinder::new(self.path);
-        
-        // Try multiple strategies
-        if let Some(ref bid) = build_id {
-            if let Some(path) = finder.find_by_build_id(bid) {
-                return Some(path);
-            }
-        }
-        
-        if let Some(ref link) = gnu_debuglink {
-            if let Some(path) = finder.find_by_debuglink(link) {
-                return Some(path);
-            }
-        }
-        
-        // Look for .debug file next to binary
-        finder.find_adjacent_debug()
-    }
-    
-    fn check_debuginfod(&self, build_id: &Option<String>, args: &Args) -> (Option<bool>, Option<String>) {
-        if let Some(ref bid) = build_id {
-            let client = DebuginfodClient::new(args.debuginfod_urls.clone());
-            
-            if let Ok((available, url)) = client.check_available(bid) {
-                return (Some(available), url);
-            }
-        }
-        (Some(false), None)
+pub fn inspect(data: ImageData<'_>, info: &mut BinaryInfo, security: bool) -> Result<()> {
+    match class(data)? {
+        ELFCLASS32 => inspect_header::<FileHeader32<Endianness>>(data, info, security),
+        ELFCLASS64 => inspect_header::<FileHeader64<Endianness>>(data, info, security),
+        _ => anyhow::bail!("unknown ELF class"),
     }
 }
 
+pub fn build_id(path: &Path) -> Result<Option<String>> {
+    let mut file = open_file(path)?;
+    anyhow::ensure!(
+        read_magic(&mut file)? == Some(Kind::Elf),
+        "expected an ELF file"
+    );
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "expected a regular file");
+    let image = Image::new(file, metadata.len());
+    let data = image.data();
+    match class(data)? {
+        ELFCLASS32 => header_build_id::<FileHeader32<Endianness>>(data),
+        ELFCLASS64 => header_build_id::<FileHeader64<Endianness>>(data),
+        _ => anyhow::bail!("unknown ELF class"),
+    }
+}
+
+fn class<'a>(data: impl ReadRef<'a>) -> Result<u8> {
+    data.read_bytes_at(4, 1)
+        .map(|bytes| bytes[0])
+        .map_err(|_| anyhow::anyhow!("truncated ELF identification"))
+}
+
+fn header_build_id<'a, H: FileHeader>(data: impl ReadRef<'a>) -> Result<Option<String>> {
+    let header = H::parse(data)?;
+    let endian = header.endian()?;
+    find_build_id::<H>(
+        data,
+        endian,
+        header.section_headers(endian, data)?,
+        header.program_headers(endian, data)?,
+    )
+}
+
+fn inspect_header<'a, H: FileHeader>(
+    data: impl ReadRef<'a>,
+    info: &mut BinaryInfo,
+    security: bool,
+) -> Result<()> {
+    let header = H::parse(data)?;
+    let endian = header.endian()?;
+    let sections = header.section_headers(endian, data)?;
+    let segments = header.program_headers(endian, data)?;
+    let names = match header.section_strings_index(endian, data) {
+        Ok(index) => sections
+            .get(index.0)
+            .context("invalid ELF section name table index")?
+            .data(endian, data)
+            .map_err(|_| anyhow::anyhow!("invalid ELF section name table range"))?,
+        Err(_) if header.e_shstrndx(endian) == 0 => &[],
+        Err(error) => return Err(error.into()),
+    };
+
+    info.binary_type = "ELF".into();
+    let machine = header.e_machine(endian);
+    info.architecture = match machine {
+        EM_X86_64 => "x86_64",
+        EM_386 => "i386",
+        EM_ARM => "ARM",
+        EM_AARCH64 => "AArch64",
+        EM_RISCV => "RISC-V",
+        EM_PPC => "PowerPC",
+        EM_PPC64 => "PowerPC64",
+        EM_MIPS => "MIPS",
+        EM_S390 => "S390",
+        _ => "",
+    }
+    .to_owned();
+    if info.architecture.is_empty() {
+        info.architecture = format!("Unknown (0x{machine:x})");
+    }
+    info.is_64bit = header.is_class_64();
+    info.is_stripped = true;
+    let entry: u64 = header.e_entry(endian).into();
+    info.entry_point = (entry != 0).then(|| format!("0x{entry:x}"));
+
+    let mut debuglink = None;
+    for section in sections {
+        if section.sh_type(endian) == SHT_SYMTAB {
+            info.is_stripped = false;
+        }
+        let Some(name) = c_string(names, section.sh_name(endian)) else {
+            continue;
+        };
+        if name.starts_with(b".debug_") || name.starts_with(b".zdebug_") {
+            info.debug_sections
+                .push(String::from_utf8_lossy(name).into_owned());
+        } else if name == b".gnu_debuglink" {
+            let bytes = section
+                .data(endian, data)
+                .map_err(|_| anyhow::anyhow!("invalid ELF debuglink range"))?;
+            if let Some(name) = c_string(bytes, 0).and_then(|name| std::str::from_utf8(name).ok()) {
+                info.gnu_debuglink = Some(name.to_owned());
+                if safe_basename(name) {
+                    let offset = (name.len() + 4) & !3;
+                    let crc = bytes.get(offset..offset + 4).map(|bytes| {
+                        let bytes = bytes.try_into().expect("four bytes");
+                        if header.is_little_endian() {
+                            u32::from_le_bytes(bytes)
+                        } else {
+                            u32::from_be_bytes(bytes)
+                        }
+                    });
+                    debuglink = Some((name, crc));
+                }
+            }
+        }
+    }
+    info.debug_sections.sort_unstable();
+    info.has_debug_info = !info.debug_sections.is_empty();
+    info.build_id = find_build_id::<H>(data, endian, sections, segments)?;
+
+    let executable_type = header.e_type(endian);
+    let section_symbols = sections
+        .iter()
+        .any(|section| section.sh_type(endian) == SHT_DYNSYM);
+    let mut dynamic = Dynamic::default();
+
+    for segment in segments {
+        match segment.p_type(endian) {
+            PT_INTERP => {
+                info.interpreter = segment
+                    .interpreter(endian, data)?
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+            }
+            PT_DYNAMIC if executable_type == ET_DYN || (security && !section_symbols) => {
+                if let Some(entries) = segment.dynamic(endian, data)? {
+                    dynamic = Dynamic::read(entries, endian);
+                }
+            }
+            PT_GNU_STACK => info.has_nx = segment.p_flags(endian) & PF_X == 0,
+            PT_GNU_RELRO => info.has_relro = true,
+            _ => {}
+        }
+    }
+    let shared_object = executable_type == ET_DYN;
+    info.is_pie = shared_object && (dynamic.pie || info.interpreter.is_some());
+    info.is_executable = executable_type == ET_EXEC || info.is_pie;
+    info.is_library = shared_object && !info.is_pie;
+
+    if security {
+        if section_symbols {
+            inspect_symbols::<H>(data, endian, sections, info)?;
+        } else if let Some(symbols) = dynamic.symbols::<H>(data, endian, segments)? {
+            symbol_security(symbols.entries, symbols.strings, endian, info);
+        }
+    }
+
+    info.debug_file_path =
+        crate::symbol_finder::find_elf(&info.file_path, info.build_id.as_deref(), debuglink);
+    Ok(())
+}
+
+fn find_build_id<'a, H: FileHeader>(
+    data: impl ReadRef<'a>,
+    endian: H::Endian,
+    sections: &[H::SectionHeader],
+    segments: &[H::ProgramHeader],
+) -> Result<Option<String>> {
+    for section in sections {
+        if let Some(id) = note_build_id(section.notes(endian, data)?, endian)? {
+            return Ok(Some(id));
+        }
+    }
+    for segment in segments {
+        if let Some(id) = note_build_id(segment.notes(endian, data)?, endian)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn note_build_id<H: FileHeader>(
+    notes: Option<NoteIterator<'_, H>>,
+    endian: H::Endian,
+) -> Result<Option<String>> {
+    if let Some(mut notes) = notes {
+        while let Some(note) = notes.next()? {
+            if note.name() == ELF_NOTE_GNU
+                && note.n_type(endian) == NT_GNU_BUILD_ID
+                && !note.desc().is_empty()
+            {
+                return Ok(Some(hex::encode(note.desc())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn inspect_symbols<'a, H: FileHeader>(
+    data: impl ReadRef<'a>,
+    endian: H::Endian,
+    sections: &[H::SectionHeader],
+    info: &mut BinaryInfo,
+) -> Result<()> {
+    for section in sections {
+        if section.sh_type(endian) != SHT_DYNSYM {
+            continue;
+        }
+        let symbols = section
+            .data_as_array::<H::Sym, _>(endian, data)
+            .map_err(|_| anyhow::anyhow!("invalid ELF dynamic symbols"))?;
+        let strings = sections
+            .get(section.sh_link(endian) as usize)
+            .context("invalid ELF dynamic string table index")?
+            .data(endian, data)
+            .map_err(|_| anyhow::anyhow!("invalid ELF dynamic string table range"))?;
+        symbol_security(symbols, strings, endian, info);
+        if info.has_canary && info.has_fortify {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn symbol_security<S: Sym>(
+    symbols: &[S],
+    strings: &[u8],
+    endian: S::Endian,
+    info: &mut BinaryInfo,
+) {
+    for symbol in symbols {
+        let Some(name) = c_string(strings, symbol.st_name(endian)) else {
+            continue;
+        };
+
+        let canary = matches!(
+            name,
+            b"__stack_chk_fail" | b"__stack_chk_fail_local" | b"__stack_chk_guard"
+        );
+        info.has_canary |= canary;
+        info.has_fortify |= !canary && name.starts_with(b"__") && name.ends_with(b"_chk");
+        if info.has_canary && info.has_fortify {
+            break;
+        }
+    }
+}
+
+pub fn safe_basename(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(part)) if part == name)
+        && components.next().is_none()
+        && !name.contains(['\\', ':'])
+}

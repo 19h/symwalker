@@ -1,6 +1,6 @@
 [package]
 name = "symwalker"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 description = "Advanced ELF/Mach-O binary scanner with intelligent debug symbol detection and analysis"
 repository = "https://github.com/19h/symwalker"
@@ -13,21 +13,17 @@ path = "src/main.rs"
 
 [dependencies]
 # Binary parsing
-goblin = "0.8"
-object = { version = "0.36", features = ["read_core", "elf", "macho", "unaligned"] }
-memmap2 = "0.9"
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "macho", "unaligned", "std"] }
 
 # File system
 walkdir = "2.5"
+tempfile = "3"
+crc32fast = "1"
+crossbeam-channel = "0.5"
 
 # CLI
 clap = { version = "4.5", features = ["derive", "cargo"] }
 anyhow = "1.0"
-thiserror = "1.0"
-
-# Output formatting
-colored = "2.1"
-atty = "0.2"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -42,9 +38,11 @@ reqwest = { version = "0.12", features = ["blocking", "rustls-tls"], default-fea
 # UUID for Mach-O
 uuid = "1.10"
 
-# Hashing for build-id
-sha2 = "0.10"
+# Build ID formatting
 hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

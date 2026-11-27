@@ -1,261 +1,331 @@
-use anyhow::Result;
-use colored::*;
-use crate::binary::BinaryInfo;
+use std::io::{self, BufWriter, IsTerminal, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-pub trait OutputFormatter {
-    fn format(&self, binaries: &[BinaryInfo]) -> Result<()>;
+use anyhow::{Context, Result};
+
+use crate::cli::Args;
+use crate::engine::Record;
+use crate::transfer::{temporary_file, Collection, Transfer};
+
+pub struct Reporter<'a, W> {
+    args: &'a Args,
+    output: W,
+    color: bool,
+    manifest: Option<Manifest>,
+    last_flush: Instant,
+    dirty: bool,
+    totals: Totals,
 }
 
-pub struct HumanFormatter {
-    verbose: bool,
+#[derive(Default)]
+struct Totals {
+    selected: u64,
+    elf: u64,
+    embedded: u64,
+    local: u64,
+    remote: u64,
+    stripped: u64,
 }
 
-impl HumanFormatter {
-    pub fn new(verbose: bool) -> Self {
-        Self { verbose }
+impl<'a, W: Write> Reporter<'a, W> {
+    pub fn new(args: &'a Args, output: W) -> Result<Self> {
+        let manifest = args.output.as_deref().map(Manifest::new).transpose()?;
+        let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        Ok(Self {
+            args,
+            output,
+            color,
+            manifest,
+            last_flush: Instant::now(),
+            dirty: false,
+            totals: Totals::default(),
+        })
     }
-    
-    fn format_size(bytes: u64) -> String {
-        const KB: u64 = 1024;
-        const MB: u64 = KB * 1024;
-        const GB: u64 = MB * 1024;
-        
-        if bytes >= GB {
-            format!("{:.2} GB", bytes as f64 / GB as f64)
-        } else if bytes >= MB {
-            format!("{:.2} MB", bytes as f64 / MB as f64)
-        } else if bytes >= KB {
-            format!("{:.2} KB", bytes as f64 / KB as f64)
+
+    pub fn report(&mut self, record: &Record) -> Result<()> {
+        if self.args.json || self.args.jsonl {
+            if self.args.json {
+                self.output.write_all(if self.totals.selected == 0 {
+                    b"[\n"
+                } else {
+                    b",\n"
+                })?;
+            }
+            serde_json::to_writer(&mut self.output, record)?;
+            if self.args.jsonl {
+                writeln!(self.output)?;
+            }
         } else {
-            format!("{} B", bytes)
+            self.human(record)?;
         }
-    }
-}
 
-impl OutputFormatter for HumanFormatter {
-    fn format(&self, binaries: &[BinaryInfo]) -> Result<()> {
-        if binaries.is_empty() {
-            println!("{}", "No binaries found.".yellow());
-            return Ok(());
+        self.dirty = true;
+        if self.totals.selected == 0 {
+            self.flush()?;
         }
-        
-        println!("Found {} binar{}", 
-            binaries.len().to_string().bright_white().bold(),
-            if binaries.len() == 1 { "y" } else { "ies" }
-        );
-        println!();
-        
-        for (idx, binary) in binaries.iter().enumerate() {
-            self.format_binary(idx + 1, binary)?;
+        if let (Some(manifest), Some(collection)) = (&mut self.manifest, &record.output) {
+            manifest.record(&record.binary.file_path, collection)?;
         }
-        
+        let binary = &record.binary;
+        self.totals.selected += 1;
+        self.totals.elf += u64::from(binary.binary_type == "ELF");
+        self.totals.embedded += u64::from(binary.has_debug_info);
+        self.totals.local += u64::from(binary.has_local_debug_symbols());
+        self.totals.remote += u64::from(binary.has_remote_debug_symbols());
+        self.totals.stripped += u64::from(binary.is_stripped);
+        self.flush_if_due()
+    }
+
+    pub fn flush_if_due(&mut self) -> Result<()> {
+        if self.dirty && self.last_flush.elapsed() >= Duration::from_millis(200) {
+            self.flush()?;
+        }
         Ok(())
     }
-}
 
-impl HumanFormatter {
-    fn format_binary(&self, index: usize, binary: &BinaryInfo) -> Result<()> {
-        // Header
-        let type_label = if binary.is_executable {
+    fn flush(&mut self) -> Result<()> {
+        self.output.flush()?;
+        self.dirty = false;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    pub fn finish(mut self, scanned: u64, elapsed: Duration) -> Result<()> {
+        let totals = &self.totals;
+        if self.args.json {
+            self.output.write_all(if totals.selected == 0 {
+                b"[]\n"
+            } else {
+                b"\n]\n"
+            })?;
+        } else if !self.args.jsonl {
+            writeln!(self.output, "\nSummary")?;
+            writeln!(
+                self.output,
+                "  Binaries: {} selected of {scanned} ({} ELF, {} Mach-O)",
+                totals.selected,
+                totals.elf,
+                totals.selected - totals.elf
+            )?;
+            writeln!(
+                self.output,
+                "  Symbols: {} embedded, {} local, {} remotely available, {} stripped",
+                totals.embedded, totals.local, totals.remote, totals.stripped
+            )?;
+            writeln!(self.output, "  Elapsed: {:.2} s", elapsed.as_secs_f64())?;
+        }
+        self.output.flush()?;
+        if let Some(manifest) = self.manifest {
+            manifest.finish(totals.selected)?;
+        }
+        Ok(())
+    }
+
+    fn human(&mut self, record: &Record) -> Result<()> {
+        let info = &record.binary;
+        let tag = if info.is_executable {
             "EXE"
-        } else if binary.is_library {
+        } else if info.is_library {
             "LIB"
         } else {
             "BIN"
         };
-        
-        println!("{} Binary #{} ({})", 
-            "●".bright_cyan(),
-            index.to_string().bright_white(),
-            type_label.bright_yellow()
-        );
-        
-        // Basic info
-        println!("   {}: {}", 
-            "Path".bright_black(),
-            binary.file_path.display().to_string().white()
-        );
-        println!("   {}: {}", 
-            "Size".bright_black(),
-            Self::format_size(binary.file_size).white()
-        );
-        println!("   {}: {} {}", 
-            "Architecture".bright_black(),
-            binary.architecture.white(),
-            if binary.is_64bit { "(64-bit)" } else { "(32-bit)" }.bright_black()
-        );
-        println!("   {}: {}", 
-            "Type".bright_black(),
-            binary.binary_type.white()
-        );
-        println!("   {}: {}", 
-            "Modified".bright_black(),
-            binary.file_modified.format("%Y-%m-%d %H:%M:%S UTC").to_string().white()
-        );
-        
-        // Verbose mode
-        if self.verbose {
-            if let Some(ref entry) = binary.entry_point {
-                println!("   {}: {}", "Entry Point".bright_black(), entry.white());
-            }
-            
-            if let Some(ref interp) = binary.interpreter {
-                println!("   {}: {}", "Interpreter".bright_black(), interp.white());
-            }
-            
-            // Security features
-            println!();
-            println!("   {}", "Security Features:".bright_cyan());
-            println!("      PIE: {}", if binary.is_pie { "✓".green() } else { "✗".red() });
-            println!("      NX: {}", if binary.has_nx { "✓".green() } else { "✗".red() });
-            println!("      Canary: {}", if binary.has_canary { "✓".green() } else { "✗".red() });
-            
-            if binary.binary_type == "ELF" {
-                println!("      RELRO: {}", if binary.has_relro { "✓".green() } else { "✗".red() });
-                println!("      Fortify: {}", if binary.has_fortify { "✓".green() } else { "✗".red() });
-            }
-        }
-        
-        println!();
-        
-        // Debug info status
-        if binary.is_stripped {
-            println!("   {}: {}", 
-                "Symbols".bright_black(),
-                "Stripped".red()
-            );
+        let (marker, color) = if info.has_local_debug_symbols() {
+            ("+", "32")
+        } else if info.has_remote_debug_symbols() {
+            ("+", "33")
         } else {
-            println!("   {}: {}", 
-                "Symbols".bright_black(),
-                "Present".green()
-            );
+            ("-", "90")
+        };
+        let output = &mut self.output;
+        if self.color {
+            write!(output, "\x1b[{color}m{marker}\x1b[0m ")?;
+        } else {
+            write!(output, "{marker} ")?;
         }
-        
-        if binary.has_debug_info {
-            println!("   {}: {} {}", 
-                "Debug Info".bright_black(),
-                "✓".green(),
-                "Embedded".bright_black()
-            );
-        }
-        
-        // ELF-specific
-        if binary.binary_type == "ELF" {
-            if let Some(ref build_id) = binary.build_id {
-                println!("   {}: {}", 
-                    "Build ID".bright_black(),
-                    build_id.bright_white()
-                );
-            }
-            
-            if let Some(ref debuglink) = binary.gnu_debuglink {
-                println!("   {}: {}", 
-                    "GNU Debuglink".bright_black(),
-                    debuglink.white()
-                );
-            }
-            
-            if !binary.debug_sections.is_empty() && self.verbose {
-                println!("   {}: {}", 
-                    "Debug Sections".bright_black(),
-                    binary.debug_sections.join(", ").white()
-                );
-            }
-        }
-        
-        // Mach-O specific
-        if binary.binary_type == "Mach-O" {
-            if let Some(ref uuid) = binary.uuid {
-                println!("   {}: {}", 
-                    "UUID".bright_black(),
-                    uuid.bright_white()
-                );
-            }
-            
-            if let Some(ref dsym) = binary.dsym_bundle {
-                println!();
-                println!("   {}: {} {}", 
-                    "dSYM Bundle".bright_black(),
-                    "✓".green(),
-                    "Found".bright_black()
-                );
-                println!("      {}: {}", 
-                    "Path".bright_black(),
-                    dsym.display().to_string().white()
-                );
+        write!(
+            output,
+            "{:?}  {} {} {tag}",
+            info.file_path, info.binary_type, info.architecture
+        )?;
+        if !self.args.verbose {
+            let symbols = if info.has_debug_info {
+                "embedded symbols"
+            } else if info.has_local_debug_symbols() {
+                "local symbols"
+            } else if info.has_remote_debug_symbols() {
+                "remote symbols"
+            } else if info.debuginfod_error.is_some() {
+                "remote error"
+            } else if info.debuginfod_available == Some(false) {
+                "remote missing"
+            } else if info.is_stripped {
+                "stripped"
             } else {
-                println!();
-                println!("   {}: {} {}", 
-                    "dSYM Bundle".bright_black(),
-                    "✗".red(),
-                    "Not found".bright_black()
-                );
-            }
+                "symbol table"
+            };
+            write!(output, "  {symbols}")?;
         }
-        
-        // Local debug file
-        if let Some(ref debug_path) = binary.debug_file_path {
-            if binary.binary_type == "ELF" {
-                println!();
-                println!("   {}: {} {}", 
-                    "Local Debug".bright_black(),
-                    "✓".green(),
-                    "Found".bright_black()
-                );
-                println!("      {}: {}", 
-                    "Path".bright_black(),
-                    debug_path.display().to_string().white()
-                );
-            }
-        } else if binary.binary_type == "ELF" && !binary.has_debug_info {
-            println!();
-            println!("   {}: {} {}", 
-                "Local Debug".bright_black(),
-                "✗".red(),
-                "Not found".bright_black()
-            );
-        }
-        
-        // Remote availability (debuginfod)
-        if let Some(available) = binary.debuginfod_available {
-            println!();
-            if available {
-                println!("   {}: {} {}", 
-                    "Remote Debug".bright_black(),
-                    "✓".green(),
-                    "Available".bright_black()
-                );
-                if let Some(ref url) = binary.debuginfod_url {
-                    if self.verbose {
-                        println!("      {}: {}", 
-                            "URL".bright_black(),
-                            url.white()
-                        );
-                    }
+        writeln!(output)?;
+        if self.args.verbose {
+            writeln!(output, "   Size:          {} B", info.file_size)?;
+            writeln!(
+                output,
+                "   Modified:      {}",
+                info.file_modified.format("%Y-%m-%d %H:%M:%S UTC")
+            )?;
+            writeln!(
+                output,
+                "   Architecture:  {} ({}-bit)",
+                info.architecture,
+                if info.is_64bit { 64 } else { 32 }
+            )?;
+            writeln!(
+                output,
+                "   Symbols:       {}",
+                if info.is_stripped {
+                    "stripped"
+                } else {
+                    "symbol table present"
                 }
-            } else {
-                println!("   {}: {} {}", 
-                    "Remote Debug".bright_black(),
-                    "✗".red(),
-                    "Not available".bright_black()
-                );
+            )?;
+            if info.has_debug_info {
+                writeln!(output, "   Debug info:    Embedded")?;
+            }
+            if !info.debug_sections.is_empty() {
+                writeln!(
+                    output,
+                    "   Debug sections: {}",
+                    info.debug_sections.join(", ")
+                )?;
+            }
+            for (label, field) in [
+                ("Build ID", &info.build_id),
+                ("UUID", &info.uuid),
+                ("GNU debuglink", &info.gnu_debuglink),
+                ("Entry point", &info.entry_point),
+                ("Interpreter", &info.interpreter),
+                ("Debuginfod", &info.debuginfod_url),
+                ("Remote error", &info.debuginfod_error),
+            ] {
+                if let Some(value) = field {
+                    writeln!(output, "   {label:14} {value:?}")?;
+                }
+            }
+            if let Some(value) = &info.debug_file_path {
+                writeln!(output, "   Local debug:   {value:?}")?;
+            }
+            if let Some(available) = info.debuginfod_available {
+                writeln!(
+                    output,
+                    "   Remote debug:  {}",
+                    if available { "available" } else { "missing" }
+                )?;
             }
         }
-        
-        println!();
-        println!("{}", "─".repeat(60).bright_black());
-        
+        if self.args.verbose || self.args.security {
+            let mark = |value| if value { "✓" } else { "✗" };
+            write!(
+                output,
+                "   Security:      PIE {}  NX {}  Canary {}",
+                mark(info.is_pie),
+                mark(info.has_nx),
+                mark(info.has_canary)
+            )?;
+            if info.binary_type == "ELF" {
+                write!(
+                    output,
+                    "  RELRO {}  Fortify {}",
+                    mark(info.has_relro),
+                    mark(info.has_fortify)
+                )?;
+            }
+            writeln!(output)?;
+        }
+        if let Some(transfer) = &record.download {
+            write_transfer(output, "Download", transfer)?;
+        }
+        if let Some(collection) = &record.output {
+            if let Some(transfer) = &collection.binary_status {
+                write_transfer(output, "Binary copy", transfer)?;
+            }
+            if let Some(transfer) = &collection.symbols_status {
+                write_transfer(output, "Symbol collection", transfer)?;
+            }
+        }
+        if self.args.verbose {
+            writeln!(output)?;
+        }
         Ok(())
     }
 }
 
-pub struct JsonFormatter;
+fn write_transfer(output: &mut impl Write, label: &str, transfer: &Transfer) -> io::Result<()> {
+    write!(output, "   {label:17} {}", transfer.describe())?;
+    match transfer {
+        Transfer::Written { path }
+        | Transfer::Exists { path }
+        | Transfer::Shared { path }
+        | Transfer::NameConflict { path } => write!(output, " {path:?}")?,
+        Transfer::Failed { error } => write!(output, " {error}")?,
+        _ => {}
+    }
+    writeln!(output)
+}
 
-impl OutputFormatter for JsonFormatter {
-    fn format(&self, binaries: &[BinaryInfo]) -> Result<()> {
-        let json = serde_json::to_string_pretty(&binaries)?;
-        println!("{}", json);
+struct Manifest {
+    file: BufWriter<tempfile::NamedTempFile>,
+    destination: std::path::PathBuf,
+    first: bool,
+}
+
+impl Manifest {
+    fn new(directory: &Path) -> Result<Self> {
+        let mut file =
+            BufWriter::new(temporary_file(directory).context("create temporary manifest")?);
+        writeln!(file, "{{\"files\":[")?;
+        Ok(Self {
+            file,
+            destination: directory.join("manifest.json"),
+            first: true,
+        })
+    }
+
+    fn record(&mut self, binary: &Path, collection: &Collection) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct Entry<'a> {
+            binary: String,
+            #[serde(flatten)]
+            collection: &'a Collection,
+        }
+        if !self.first {
+            writeln!(self.file, ",")?;
+        }
+        serde_json::to_writer(
+            &mut self.file,
+            &Entry {
+                binary: binary.display().to_string(),
+                collection,
+            },
+        )?;
+        self.first = false;
+        Ok(())
+    }
+
+    fn finish(mut self, count: u64) -> Result<()> {
+        writeln!(self.file, "\n],\"count\":{count}}}")?;
+        self.file.flush()?;
+        let file = self.file.into_inner().map_err(|error| error.into_error())?;
+        if let Ok(metadata) = self.destination.symlink_metadata() {
+            anyhow::ensure!(
+                metadata.is_file(),
+                "refusing to replace non-regular manifest {:?}",
+                self.destination
+            );
+        }
+        file.persist(&self.destination)
+            .context("publish manifest")?;
         Ok(())
     }
 }
-

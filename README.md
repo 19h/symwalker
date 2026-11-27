@@ -14,21 +14,24 @@
 
 <br />
 
-`symwalker` is a powerful command-line utility that recursively scans directories for ELF (Linux) and Mach-O (macOS) binaries, providing comprehensive analysis of debug symbols, security features, and binary characteristics. It employs intelligent heuristics to locate debug symbols in standard locations, checks debuginfod servers for remote availability, and analyzes dSYM bundles for macOS binaries.
+`symwalker` scans files and directory trees for ELF and Mach-O binaries,
+reports their debug symbols and security features, and collects matching symbol
+files. Version 3.0.0 adds parallel inspection and debuginfod requests with
+live progress on stderr, in-place downloads, and streaming JSON Lines.
 
 ## Features
 
 ### Core Capabilities
-*   **🎨 Beautiful CLI Output:** Color-coded status indicators with organized, structured information display
-*   **🔍 Multi-Format Support:** Handles both ELF (Linux) and Mach-O (macOS) binary formats
-*   **🏗️ Intelligent Symbol Discovery:** Advanced heuristics for finding debug symbols in standard locations
-*   **📊 Comprehensive Binary Analysis:** Architecture, file size, timestamps, entry points, interpreters, and more
-*   **🔐 Security Analysis:** Detects PIE, NX, RELRO, stack canaries, FORTIFY_SOURCE, and other security features
-*   **🌐 Remote Symbol Checking:** Query debuginfod servers for ELF debug symbols
-*   **🍎 dSYM Support:** Locate and verify Mach-O dSYM bundles with UUID matching
-*   **📦 Symbol Extraction:** Copy binaries and debug symbols to output directory
-*   **📄 Multiple Output Formats:** Human-readable colorful output or JSON for scripting
-*   **⚡ High Performance:** Efficient binary parsing with memory-mapped files
+
+- Scan multiple inputs by file magic with independent local and network worker limits.
+- Report architecture, entry points, dynamic interpreters, and PIE, NX, RELRO,
+  canary, and Fortify indicators.
+- Find ELF debug files by build ID or GNU debuglink CRC and match Mach-O dSYMs by UUID.
+- Search debuginfod, retry transient errors, and verify downloaded ELF build IDs.
+- Copy binaries and symbols atomically into a collection with a manifest.
+  Preserve directory layout when inputs reuse basenames.
+- Stream human-readable output, JSON arrays, or JSON Lines. Progress and
+  diagnostics go to stderr.
 
 ### Symbol Discovery Heuristics
 
@@ -119,108 +122,36 @@ symwalker --max-depth 2 /usr
 symwalker --follow-symlinks /usr/bin
 ```
 
-## Example Output
-
-### Standard Output (ELF)
-
-```
-Symbol Walker - ELF/Mach-O Binary Scanner
-==================================================
-Scanning directory: /usr/bin
-
-Found 3 binaries
-
-● Binary #1 (EXE)
-   Path: /usr/bin/bash
-   Size: 1.18 MB
-   Architecture: x86_64 (64-bit)
-   Type: ELF
-   Modified: 2024-03-15 14:32:10 UTC
-
-   Symbols: Present
-   Debug Info: ✓ Embedded
-   Build ID: 4c3c4698f3e7e1d8b8f9a8c2d5e6f7a8b9c0d1e2
-   GNU Debuglink: bash.debug
-
-   Local Debug: ✓ Found
-      Path: /usr/lib/debug/usr/bin/bash.debug
-
-   Remote Debug: ✓ Available
-
-────────────────────────────────────────────────────────────
-
-● Binary #2 (LIB)
-   Path: /usr/bin/libssl.so.3
-   Size: 623.45 KB
-   Architecture: x86_64 (64-bit)
-   Type: ELF
-   Modified: 2024-03-10 09:15:22 UTC
-
-   Symbols: Stripped
-   Build ID: 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
-
-   Local Debug: ✗ Not found
-
-   Remote Debug: ✓ Available
-
-────────────────────────────────────────────────────────────
-```
-
-### Verbose Mode with Security Analysis
+## Large scans
 
 ```shell
-symwalker -v --security /usr/bin/sudo
+# Collect binaries and symbols from a firmware corpus
+symwalker -b --download-remote --check-remote --security -v -o ./analysis ../firmwares/
+
+# Preserve separate copies of repeated names such as bin/busybox
+symwalker -b --download-remote --preserve-tree -o ./analysis ../firmwares/
+
+# Probe several input paths and download matching symbols alongside each ELF
+symwalker --search --download --original-names ./bin ./drivers/vmlinux
 ```
 
-```
-● Binary #1 (EXE)
-   Path: /usr/bin/sudo
-   Size: 234.56 KB
-   Architecture: x86_64 (64-bit)
-   Type: ELF
-   Modified: 2024-02-28 11:45:33 UTC
-   Entry Point: 0x4520
-   Interpreter: /lib64/ld-linux-x86-64.so.2
-
-   Security Features:
-      PIE: ✓
-      NX: ✓
-      Canary: ✓
-      RELRO: ✓
-      Fortify: ✓
-
-   Symbols: Present
-   Build ID: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0
-   Debug Sections: .debug_info, .debug_abbrev, .debug_line, .debug_str
-```
-
-### macOS Output (Mach-O)
-
-```
-● Binary #1 (EXE)
-   Path: /Applications/Calculator.app/Contents/MacOS/Calculator
-   Size: 456.78 KB
-   Architecture: ARM64 (64-bit)
-   Type: Mach-O
-   Modified: 2024-04-01 16:20:15 UTC
-
-   Symbols: Present
-   UUID: 12345678-90AB-CDEF-1234-567890ABCDEF
-
-   dSYM Bundle: ✓ Found
-      Path: /Applications/Calculator.app/Contents/MacOS/Calculator.dSYM
-
-   Security Features:
-      PIE: ✓
-      NX: ✓
-      Canary: ✓
-```
+Progress goes to stderr from the start of the scan, including when stdout is redirected.
+Each update reports discovery and inspection counts, selected binaries, HTTP attempts and
+received bytes, completed transfers, errors, and a sample active path for each stage.
+Use `--progress-interval` to change the reporting period and `--quiet` to suppress
+progress while keeping errors. Human-readable reports and machine-readable records
+are emitted in completion order.
 
 ### JSON Output
 
 ```shell
-symwalker --json /usr/bin/ls
+symwalker --json --check-remote /usr/bin/ls
 ```
+
+Use `--jsonl` for independent records that consumers can process as soon as they
+arrive. `--json` emits the same records inside an array. A failed remote lookup
+sets `debuginfod_error` and leaves `debuginfod_available` null. A successful lookup
+that confirms absence sets availability to false.
 
 ```json
 [
@@ -254,35 +185,36 @@ symwalker --json /usr/bin/ls
 ]
 ```
 
-## Command-Line Options
+## Command-line options
 
-```
-Advanced ELF/Mach-O binary scanner with intelligent debug symbol detection
+Run `symwalker --help` for the complete list. Each input can be a directory or a
+file. Directory scans probe file magic regardless of extension by default.
+`-e/--ext` limits directory discovery to the given extensions, and explicit file
+arguments bypass that filter. `--max-depth` and `--follow-symlinks` control traversal.
 
-Usage: symwalker [OPTIONS] <DIRECTORY>
+| Option | Behavior |
+|--------|----------|
+| `-s, --search` | Include only ELF binaries with server-confirmed symbols. |
+| `--check-remote` | Annotate remote availability. |
+| `--remote-only` | Select ELF binaries with a build ID. With `--check-remote`, require server confirmation. |
+| `-d, --download` | Save missing ELF symbols beside the binary as `<binary>.debug`. |
+| `-n, --original-names` | Use a valid recorded GNU debuglink basename for downloads. |
+| `--download-remote -o DIR` | Collect missing ELF symbols in `DIR`. The default name is `<build-id>.debug`. A successful GET also establishes availability. |
+| `-b, --copy-binaries` | Copy selected binaries as well as their symbols. Requires `-o`. |
+| `--preserve-tree` | Mirror input subdirectories under `DIR/tree/`. Multiple inputs get numbered root directories in argument order. |
+| `-j, --jobs N` | Set the number of symbol and output workers. Defaults to 16. |
+| `--scan-jobs N` | Set the number of local inspection workers. Defaults to the number of available CPUs, capped at 16. |
+| `--remote-timeout S` | Limit each download attempt to `S` seconds, including the response body. Defaults to 60. Probes and connection attempts use at most 5 seconds. |
 
-Arguments:
-  <DIRECTORY>  Directory to scan for binaries
+The default local listing omits stripped binaries without local symbols.
+`--show-stripped` includes them. Remote selection, remote operations, and
+`--copy-binaries` also include stripped binaries that pass the requested filters.
 
-Options:
-  -v, --verbose              Show detailed information about each binary
-      --local-only           Only show binaries with local debug symbols
-      --remote-only          Only show binaries with remote symbols available
-      --check-remote         Check if remote symbols exist via debuginfod
-  -o, --output <DIR>         Copy binaries and debug symbols to output directory
-      --copy-binaries        Copy binaries in addition to debug symbols
-      --download-remote      Download remote debug symbols (requires --output)
-  -f, --force                Overwrite existing files in output directory
-      --json                 Output results as JSON
-      --max-depth <N>        Maximum recursion depth
-      --follow-symlinks      Follow symbolic links
-      --show-stripped        Show stripped binaries (without debug info)
-      --debuginfod-urls <URLS>  Custom debuginfod server URLs (comma-separated)
-      --check-dsym           Check for dSYM bundles in standard macOS locations
-      --security             Analyze binary security features (NX, PIE, RELRO, etc.)
-  -h, --help                 Print help
-  -V, --version              Print version
-```
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | The scan completed. Confirmed absence from a symbol server is a normal result. |
+| 1 | One or more paths, binary inspections, remote lookups, or transfers failed. Independent work continues and successful results are reported. |
+| 2 | Invalid command line. |
 
 ## Use Cases
 
@@ -329,7 +261,7 @@ symwalker --json --security /usr/bin > security-audit.json
 
 ```shell
 # Find binaries with embedded debug info
-symwalker --show-stripped /usr/bin | grep "Embedded"
+symwalker --jsonl --show-stripped /usr/bin | jq 'select(.has_debug_info)'
 
 # Collect binaries and symbols for analysis
 symwalker --copy-binaries --check-remote --download-remote -o ./re-analysis /target/dir
@@ -408,7 +340,7 @@ MyApp.dSYM/
 ### Security Features Detection
 
 **ELF:**
-- **PIE:** ET_DYN type with PT_INTERP segment
+- **PIE:** ET_DYN with a PT_INTERP segment or the DF_1_PIE flag
 - **NX:** PT_GNU_STACK segment without execute permission
 - **RELRO:** PT_GNU_RELRO segment
 - **Canary:** `__stack_chk_fail` symbol present
@@ -421,18 +353,24 @@ MyApp.dSYM/
 
 ## Performance
 
-`symwalker` is optimized for speed and efficiency:
+Discovery, header inspection, and symbol or output work overlap through bounded
+queues. Ordinary files require only a magic read. For candidates, the parser reads
+header and metadata ranges within a 64 MiB per-image budget. DWARF payloads and
+relocation tables stay on disk. The ELF security pass uses dynamic symbols and can
+locate them through program headers when section headers are absent.
 
-*   **Memory-mapped I/O:** Zero-copy binary parsing
-*   **Parallel-ready:** Clean architecture for future multi-threading
-*   **Lazy evaluation:** Remote checks only when requested
-*   **Smart caching:** Reuses parsed data structures
-*   **Efficient traversal:** Uses walkdir for fast directory scanning
+For a tree with `F` visited entries, `M` bytes of inspected metadata or
+checksummed symbols, and `T` bytes transferred, local work is proportional to
+`F + M + T`, plus path handling and result encoding. The file queue holds two
+batches of up to 32 paths per inspection worker. The binary and result queues
+each hold up to four records per symbol and output worker. Lookup and destination
+indexes grow with the number of distinct build IDs and output destinations.
 
-**Typical performance:**
-*   Local scans: 100-500 binaries/second
-*   With remote checks: Limited by network latency (50-200ms per request)
-*   JSON parsing: 1000+ binaries/second
+One HTTP client shares connections across workers. Build-ID lookup results are
+reused within a run. Successful download bodies are staged on disk and reused
+within a cache of up to 512 MiB and 256 entries, plus active downloads. Connection
+failures, timeouts, and transient HTTP statuses receive up to two retries per
+endpoint. A download is published only after its ELF build ID matches the request.
 
 ## Environment Variables
 
@@ -446,7 +384,15 @@ export NO_COLOR=1
 
 ## Output Files
 
-When using `--output` to copy files, the following structure is created:
+By default `--output` collects files by basename. If different sources claim the
+same destination, the first claim owns that name and subsequent claims receive
+`name_conflict`. Use `--preserve-tree` for corpora with repeated basenames. An
+output directory nested beneath an input is skipped during discovery.
+
+Regular files are staged before publication. Existing destinations are kept by
+default. `--force` permits replacement of regular files. Collected dSYM bundles
+are staged as directories and published together. The completed run publishes
+`manifest.json` with operation paths and statuses.
 
 ```
 output_directory/
@@ -485,7 +431,8 @@ The `manifest.json` contains metadata:
 ## Notes
 
 *   Debuginfod requires internet connectivity; corporate firewalls may block access
-*   dSYM bundle detection requires `--check-dsym` flag for comprehensive search
+*   `--check-dsym` checks adjacent bundles by UUID and indexes Xcode DerivedData once per run when needed.
+*   Universal Mach-O binaries report their first slice. dSYM lookup searches its debug files and their slices for the reported UUID.
 *   Some binaries may fail to parse if corrupted, packed, or use non-standard structures
 *   Strip detection is based on symbol table presence, not section removal
 *   Security feature detection is heuristic-based and may not catch all variants
